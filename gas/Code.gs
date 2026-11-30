@@ -11,10 +11,11 @@
  * （「最終更新」より左に空いている列があればそこに、無ければ右端に）。
  * シートに無い商品は下に行を足します。ほかの列・ほかのシートには触れません。
  *
- * 事務所のパソコンで「在庫数」「単位」を直した場合：
- * - アプリは ?action=read でシートの在庫数を読み、直された数を iPad に取り込みます。
- * - アプリは書き込むとき、項目ごとに「アプリが最後に見たシートの値（base）」を送ります。
- *   シートの値が base と違う（アプリがまだ取り込んでいない変更がある）行は書き換えず、skipped で返します。
+ * 事務所のパソコンで「在庫数」「単位」「発注目安」「保管場所」を直した場合：
+ * - アプリは ?action=read でシートを読み、直された値を iPad に取り込みます。
+ * - アプリは書き込むとき、項目ごとに「アプリが最後に見たシートの値」を送ります
+ *   （base＝在庫数｜単位、baseM＝発注目安｜保管場所）。
+ *   シートの値がそれと違う（アプリがまだ取り込んでいない変更がある）行は書き換えず、skipped で返します。
  */
 const KEY = 'ここを合言葉に書き換える';
 const SHEET_NAME = '在庫管理';
@@ -37,10 +38,15 @@ function read_() {
   if (lastRow < 2 || lastCol < 1) return [];
   const header = sh.getRange(1, 1, 1, lastCol).getDisplayValues()[0].map(function (h) { return String(h).trim(); });
   const cn = header.indexOf('商品名'), cs = header.indexOf('在庫数'), cu = header.indexOf('単位');
+  const ct = header.indexOf('発注目安'), cl = header.indexOf('保管場所');
   if (cn < 0 || cs < 0) return [];
   return sh.getRange(2, 1, lastRow - 1, lastCol).getDisplayValues()
     .filter(function (r) { return String(r[cn]).trim() !== ''; })
-    .map(function (r) { return { name: String(r[cn]).trim(), stock: r[cs], unit: cu >= 0 ? r[cu] : '' }; });
+    .map(function (r) {
+      const o = { name: String(r[cn]).trim(), stock: r[cs], unit: cu >= 0 ? r[cu] : '' };
+      if (ct >= 0 && cl >= 0) { o.target = r[ct]; o.loc = r[cl]; }
+      return o;
+    });
 }
 
 /** 在庫数と単位を比べるための文字（全角→半角、カンマと空白を除く）。アプリ側と同じ決まり */
@@ -60,13 +66,13 @@ function doPost(e) {
   if (!data || data.app !== 'sweets-zaiko' || !Array.isArray(data.items)) return json_({ ok: false, error: 'format' });
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
-  let r = { skipped: [], written: {} };
+  let r = { skipped: [], written: {}, writtenM: {} };
   try {
     r = write_(data) || r;
   } finally {
     lock.releaseLock();
   }
-  return json_({ ok: true, rows: data.items.length, skipped: r.skipped, written: r.written });
+  return json_({ ok: true, rows: data.items.length, skipped: r.skipped, written: r.written, writtenM: r.writtenM });
 }
 
 function keyOk_(e) {
@@ -130,12 +136,16 @@ function write_(d) {
   // 事務所で直されて、アプリがまだ取り込んでいない行は書き換えない（アプリが次に読み込んで取り込む）
   const curStock = sh.getRange(2, col['在庫数'], n, 1).getDisplayValues();
   const curUnit = sh.getRange(2, col['単位'], n, 1).getDisplayValues();
+  const curTarget = sh.getRange(2, col['発注目安'], n, 1).getDisplayValues();
+  const curLoc = sh.getRange(2, col['保管場所'], n, 1).getDisplayValues();
   d.items.forEach(sameUnit_);
   const skipped = [];
   const items = d.items.filter(function (it) {
-    if (typeof it.base !== 'string' || merged[it.name]) return true;
+    if (merged[it.name]) return true;
     const i = rowOf[it.name];
-    if (key_(curStock[i][0], curUnit[i][0]) === it.base) return true;
+    const okS = typeof it.base !== 'string' || key_(curStock[i][0], curUnit[i][0]) === it.base;
+    const okM = typeof it.baseM !== 'string' || key_(curTarget[i][0], curLoc[i][0]) === it.baseM;
+    if (okS && okM) return true;
     skipped.push(it.name);
     return false;
   });
@@ -164,9 +174,15 @@ function write_(d) {
   // 書き込んだ行の「表示されている在庫数・単位」を返す（アプリは次の比較にこれを使う）
   const newStock = sh.getRange(2, col['在庫数'], n, 1).getDisplayValues();
   const newUnit = sh.getRange(2, col['単位'], n, 1).getDisplayValues();
-  const written = {};
-  items.forEach(function (it) { const i = rowOf[it.name]; written[it.name] = key_(newStock[i][0], newUnit[i][0]); });
-  return { skipped: skipped, written: written };
+  const newTarget = sh.getRange(2, col['発注目安'], n, 1).getDisplayValues();
+  const newLoc = sh.getRange(2, col['保管場所'], n, 1).getDisplayValues();
+  const written = {}, writtenM = {};
+  items.forEach(function (it) {
+    const i = rowOf[it.name];
+    written[it.name] = key_(newStock[i][0], newUnit[i][0]);
+    writtenM[it.name] = key_(newTarget[i][0], newLoc[i][0]);
+  });
+  return { skipped: skipped, written: written, writtenM: writtenM };
 }
 
 /** 発注目安の単位を在庫数の単位にそろえる（古い版のアプリが「単位の確認が必要」を送ってきたとき）。
