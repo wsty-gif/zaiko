@@ -130,6 +130,7 @@ function write_(d) {
   // 事務所で直されて、アプリがまだ取り込んでいない行は書き換えない（アプリが次に読み込んで取り込む）
   const curStock = sh.getRange(2, col['在庫数'], n, 1).getDisplayValues();
   const curUnit = sh.getRange(2, col['単位'], n, 1).getDisplayValues();
+  d.items.forEach(sameUnit_);
   const skipped = [];
   const items = d.items.filter(function (it) {
     if (typeof it.base !== 'string' || merged[it.name]) return true;
@@ -144,7 +145,10 @@ function write_(d) {
     const range = sh.getRange(2, col[h], n, 1);
     const vals = range.getValues();
     cleared.forEach(function (i) { vals[i][0] = ''; });
-    items.forEach(function (it) { vals[rowOf[it.name]][0] = safe_(it[FIELDS[h]]); });
+    items.forEach(function (it) {
+      if (!Object.prototype.hasOwnProperty.call(it, FIELDS[h])) return;   // 古い版のアプリが送らない列（主な購入先など）は書き換えない
+      vals[rowOf[it.name]][0] = safe_(it[FIELDS[h]]);
+    });
     range.setValues(vals);
   });
   // 購入が必要な行の「購入必要」をオレンジにする
@@ -163,6 +167,20 @@ function write_(d) {
   const written = {};
   items.forEach(function (it) { const i = rowOf[it.name]; written[it.name] = key_(newStock[i][0], newUnit[i][0]); });
   return { skipped: skipped, written: written };
+}
+
+/** 発注目安の単位を在庫数の単位にそろえる（古い版のアプリが「単位の確認が必要」を送ってきたとき）。
+ *  在庫数が1つの単位の数（「3」「6以上」）なら、発注目安を同じ単位にして、購入必要を計算し直す */
+function sameUnit_(it) {
+  const m = String(it.target === undefined || it.target === null ? '' : it.target).match(/^(\d+(?:\.\d+)?)(\D+)$/);
+  const unit = String(it.unit || '');
+  if (!m || !unit || m[2] === unit) return;
+  const s = String(it.stock).match(/^(\d+(?:\.\d+)?)(以上)?$/);
+  if (!s) return;   // 「4個＋1袋」のように単位が混ざるときはそのまま
+  const target = Number(m[1]), stock = Number(s[1]);
+  const need = Math.max(Math.round((target - stock) * 100) / 100, 0);
+  it.target = m[1] + unit;
+  if (it.need === '単位の確認が必要' || /^購入 /.test(String(it.need || ''))) it.need = need > 0 ? '購入 ' + need + unit : '';
 }
 
 function json_(o) {
