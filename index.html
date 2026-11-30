@@ -439,7 +439,7 @@ button.set-main:active{opacity:.6}
 
 /* ================= 初期データ（在庫管理.pdf / 在庫管理2.pdf より） ================= */
 var APP_ID = 'sweets-zaiko';
-var APP_VER = '2026-11-30 11:00';
+var APP_VER = '2026-11-30 11:30';
 var K_ERR = 'sweetsZaiko.lastErr';
 window.addEventListener('error', function (e) {   // iPad で起きたエラーを、設定の「スプレッドシート」に出して確かめられるようにする
   try { localStorage.setItem(K_ERR, JSON.stringify(new Date().toLocaleString('ja-JP') + ' ' + (e.message || '') + (e.lineno ? '（' + e.lineno + '行）' : ''))); } catch (x) {}
@@ -1142,6 +1142,7 @@ function commit() {
   }
   if (it.atLeast && q > it.atLeast) q = it.atLeast;   // 「6袋以上」でまとめる項目は、それより多い数は区別しない
   setE(it.id, inp.k, { q: q, u: u, t: Date.now() });
+  userEditAt = Date.now();
   if (it.cat !== 'cash' && u && (q > 0 || !defUnit(it))) adoptUnit(it, u);   // 選んだ単位を、この商品の単位と発注目安の単位にする
   renderMain();
   queueSync();
@@ -1238,7 +1239,7 @@ delete SY.sheet;   // 2026/11/26 15時台の版の記録（初めて読んだ値
 // null は「この仕組みの前の版から更新して、まだシートを読んでいない」。{} は「つないだばかり」。
 // シートの値がこれと違えば、事務所のパソコンで直されたと分かる。書き込むときは base として送り、
 // Apps Script は base と違う（まだ取り込んでいない変更がある）行を書き換えない
-var syncTimer = null, syncBusy = false, syncRev = 0;
+var syncTimer = null, syncBusy = false, syncRev = 0, syncChain = 0, userEditAt = 0;   // syncChain：人の入力なしで自動の送り直しが続いた回数（止まらない繰り返しを防ぐ）
 function saveSync() { lsSet(K_SYNC, SY); }
 function syncOn() { return /^https?:\/\/\S+$/.test(SY.url || '') && !!SY.key; }
 function syncUrl() { return SY.url + (SY.url.indexOf('?') >= 0 ? '&' : '?') + 'key=' + encodeURIComponent(SY.key); }
@@ -1408,7 +1409,7 @@ function runSync() {
   if (!syncOn() || syncBusy) return Promise.resolve(false);
   if (navigator.onLine === false) { SY.lastErr = '通信できないため、まだ反映していません'; saveSync(); renderSyncStatus(); return Promise.resolve(false); }
   syncBusy = true;
-  var rev = syncRev;
+  var rev = syncRev, started = Date.now();
   renderSyncStatus();
   // 送る前に、事務所のパソコンで直された在庫数を取り込む（取り込まずに送ると上書きしてしまうため）
   return pullSheet(true)
@@ -1426,8 +1427,13 @@ function runSync() {
     }, function (e) { throw e; })
     .catch(function (e) { SY.lastErr = e && /合言葉|書き込め/.test(e.message) ? e.message : '送れませんでした（通信やURLを確認してください）'; })
     .then(function () {
-      syncBusy = false; saveSync(); renderSyncStatus();
-      if (SY.pending && !SY.lastErr) queueSync(1000);   // 送っている間に数量が変わったら、もう一度送る
+      syncBusy = false;
+      if (SY.pending && !SY.lastErr) {   // 送っている間に数量が変わった・事務所の変更と重なった → もう一度送る
+        if (userEditAt >= started) { syncChain = 0; queueSync(1000); }   // 入力が続いているときは数えない
+        else if (++syncChain > 5) { SY.lastErr = '書き込みが続けて重なったため、自動の反映を止めました。別のiPadやSafariのタブがつながっていないか確かめてください'; syncChain = 0; }
+        else queueSync(1000);
+      } else syncChain = 0;
+      saveSync(); renderSyncStatus();
       return !SY.lastErr;
     });
 }
@@ -1925,7 +1931,7 @@ var ACT = {
   'ph-add': function (b) { var id = b.dataset.id; addPhotoFor(id, function () { if (inp && inp.id === id) renderInput(); }); },
   'in-save-close': function () { if (commit() !== 'err') closeInput(); },
   'in-save-next': function () { if (commit() !== 'err') goNext(); },
-  'in-unset': function () { delE(inp.id, inp.k); renderMain(); queueSync(); openInput(inp.id, inp.k); },
+  'in-unset': function () { userEditAt = Date.now(); delE(inp.id, inp.k); renderMain(); queueSync(); openInput(inp.id, inp.k); },
   'copy-all': function () { onCopy('all'); },
   'copy-buy': function () { onCopy('buy'); },
   end: onEnd,
@@ -1990,7 +1996,7 @@ var ACT = {
       else { SY.lastErr = j && j.error === 'key' ? '合言葉が違います' : 'スプレッドシート側の設定を確認してください'; saveSync(); renderSyncStatus(); toast(SY.lastErr); }
     }, function () { SY.lastErr = 'つながりませんでした（URLと通信を確認してください）'; saveSync(); renderSyncStatus(); toast(SY.lastErr); });
   },
-  'sy-now': function () { syncRev++; SY.pending = true; SY.lastErr = ''; saveSync(); runSync().then(function (ok) { toast(ok ? 'スプレッドシートに反映しました' : (SY.lastErr || '反映できませんでした'), ok); }); },
+  'sy-now': function () { syncChain = 0; syncRev++; SY.pending = true; SY.lastErr = ''; saveSync(); runSync().then(function (ok) { toast(ok ? 'スプレッドシートに反映しました' : (SY.lastErr || '反映できませんでした'), ok); }); },
   'sy-clear': function () {
     confirmDialog({ title: '連携をやめますか', body: '<p>この iPad からスプレッドシートへの書き込みをやめます。スプレッドシートの内容は消えません。</p>', ok: '連携をやめる' }, function () {
       SY = { url: '', key: '', lastOk: null, lastErr: '', pending: false }; saveSync(); renderSettings(); toast('連携をやめました', true);
