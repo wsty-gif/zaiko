@@ -7,7 +7,8 @@
  * 3. 表示されたウェブアプリの URL と合言葉を、アプリの「設定 → スプレッドシート」に入れる
  *
  * 「在庫管理」シートの1行目の見出し（商品名・在庫数・発注目安・単位・保管場所）を見て、
- * 商品名が同じ行の値だけを書き換えます。見出しに「購入必要」「確認日」が無ければ右に足します。
+ * 商品名が同じ行の値だけを書き換えます。見出しに「購入必要」「確認日」「主な購入先」が無ければ足します
+ * （「最終更新」より左に空いている列があればそこに、無ければ右端に）。
  * シートに無い商品は下に行を足します。ほかの列・ほかのシートには触れません。
  *
  * 事務所のパソコンで「在庫数」「単位」を直した場合：
@@ -19,8 +20,8 @@ const KEY = 'ここを合言葉に書き換える';
 const SHEET_NAME = '在庫管理';
 const SPREADSHEET_ID = '';   // スプレッドシートから開いた Apps Script なら空のままで OK
 
-const COLS = ['商品名', '在庫数', '発注目安', '単位', '保管場所', '購入必要', '確認日'];
-const FIELDS = { '在庫数': 'stock', '発注目安': 'target', '単位': 'unit', '保管場所': 'loc', '購入必要': 'need', '確認日': 'date' };
+const COLS = ['商品名', '在庫数', '発注目安', '単位', '保管場所', '購入必要', '確認日', '主な購入先'];
+const FIELDS = { '在庫数': 'stock', '発注目安': 'target', '単位': 'unit', '保管場所': 'loc', '購入必要': 'need', '確認日': 'date', '主な購入先': 'supplier' };
 
 function doGet(e) {
   if (!keyOk_(e)) return json_({ ok: false, error: 'key' });
@@ -90,7 +91,17 @@ function write_(d) {
   const header = sh.getRange(1, 1, 1, width).getValues()[0].map(function (h) { return String(h).trim(); });
   while (header.length && header[header.length - 1] === '') header.pop();
   COLS.forEach(function (h) {
-    if (header.indexOf(h) < 0) { header.push(h); sh.getRange(1, header.length).setValue(h); }
+    if (header.indexOf(h) >= 0) return;
+    const stop = header.indexOf('最終更新') >= 0 ? header.indexOf('最終更新') : header.length;
+    const lr = sh.getLastRow();
+    let slot = -1;
+    for (let i = 0; i < stop && slot < 0; i++) {
+      if (header[i] !== '') continue;
+      const vals = lr >= 2 ? sh.getRange(2, i + 1, lr - 1, 1).getValues() : [];
+      if (vals.every(function (r) { return r[0] === '' || r[0] === null; })) slot = i;   // 見出しも中身も空の列
+    }
+    if (slot < 0) { header.push(h); slot = header.length - 1; } else header[slot] = h;
+    sh.getRange(1, slot + 1).setValue(h);
   });
   const col = {};
   COLS.forEach(function (h) { col[h] = header.indexOf(h) + 1; });
@@ -99,17 +110,19 @@ function write_(d) {
   const lastRow = sh.getLastRow();
   const names = lastRow >= 2 ? sh.getRange(2, col['商品名'], lastRow - 1, 1).getValues().map(function (r) { return String(r[0]).trim(); }) : [];
   while (names.length && names[names.length - 1] === '') names.pop();
-  const rowOf = {};
+  const rowOf = {}, merged = {}, cleared = [];
   let namesChanged = false;
   d.items.forEach(function (it) {
-    let i = names.indexOf(it.name);
-    if (i < 0) {
-      (it.aliases || []).some(function (a) { const j = names.indexOf(a); if (j >= 0) { i = j; return true; } return false; });
-      if (i >= 0) { names[i] = it.name; namesChanged = true; }
+    let i = names.indexOf(it.name), j = -1;
+    (it.aliases || []).some(function (a) { const x = names.indexOf(a); if (x >= 0) { j = x; return true; } return false; });
+    if (j >= 0 && i >= 0 && j !== i) {   // 名前を変える前の行と、変えたあとに下に足された行の両方がある → 元の行を使い、足された行は空にする
+      cleared.push(i); names[i] = ''; i = -1; merged[it.name] = true;
     }
+    if (i < 0 && j >= 0) { names[j] = it.name; i = j; namesChanged = true; }
     if (i < 0) { names.push(it.name); i = names.length - 1; namesChanged = true; }
     rowOf[it.name] = i;
   });
+  if (cleared.length) namesChanged = true;
   const n = names.length;
   if (!n) return null;
   if (namesChanged) sh.getRange(2, col['商品名'], n, 1).setValues(names.map(function (x) { return [x]; }));
@@ -119,7 +132,7 @@ function write_(d) {
   const curUnit = sh.getRange(2, col['単位'], n, 1).getDisplayValues();
   const skipped = [];
   const items = d.items.filter(function (it) {
-    if (typeof it.base !== 'string') return true;
+    if (typeof it.base !== 'string' || merged[it.name]) return true;
     const i = rowOf[it.name];
     if (key_(curStock[i][0], curUnit[i][0]) === it.base) return true;
     skipped.push(it.name);
@@ -130,6 +143,7 @@ function write_(d) {
   Object.keys(FIELDS).forEach(function (h) {
     const range = sh.getRange(2, col[h], n, 1);
     const vals = range.getValues();
+    cleared.forEach(function (i) { vals[i][0] = ''; });
     items.forEach(function (it) { vals[rowOf[it.name]][0] = safe_(it[FIELDS[h]]); });
     range.setValues(vals);
   });
