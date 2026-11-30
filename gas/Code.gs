@@ -11,8 +11,8 @@
  * （「最終更新」より左に空いている列があればそこに、無ければ右端に）。
  * シートに無い商品は下に行を足します。ほかの列・ほかのシートには触れません。
  *
- * 事務所のパソコンで「在庫数」「単位」「発注目安」「保管場所」を直した場合：
- * - アプリは ?action=read でシートを読み、直された値を iPad に取り込みます。
+ * 事務所のパソコンで「在庫数」「単位」「発注目安」「保管場所」を直した場合、行を足した場合：
+ * - アプリは ?action=read でシートを読み、直された値と足された商品を iPad に取り込みます。
  * - アプリは書き込むとき、項目ごとに「アプリが最後に見たシートの値」を送ります
  *   （base＝在庫数｜単位、baseM＝発注目安｜保管場所）。
  *   シートの値がそれと違う（アプリがまだ取り込んでいない変更がある）行は書き換えず、skipped で返します。
@@ -38,13 +38,14 @@ function read_() {
   if (lastRow < 2 || lastCol < 1) return [];
   const header = sh.getRange(1, 1, 1, lastCol).getDisplayValues()[0].map(function (h) { return String(h).trim(); });
   const cn = header.indexOf('商品名'), cs = header.indexOf('在庫数'), cu = header.indexOf('単位');
-  const ct = header.indexOf('発注目安'), cl = header.indexOf('保管場所');
+  const ct = header.indexOf('発注目安'), cl = header.indexOf('保管場所'), cp = header.indexOf('主な購入先');
   if (cn < 0 || cs < 0) return [];
   return sh.getRange(2, 1, lastRow - 1, lastCol).getDisplayValues()
     .filter(function (r) { return String(r[cn]).trim() !== ''; })
     .map(function (r) {
       const o = { name: String(r[cn]).trim(), stock: r[cs], unit: cu >= 0 ? r[cu] : '' };
       if (ct >= 0 && cl >= 0) { o.target = r[ct]; o.loc = r[cl]; }
+      if (cp >= 0) o.supplier = r[cp];   // 事務所で足した行から商品を作るときに使う
       return o;
     });
 }

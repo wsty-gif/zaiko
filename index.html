@@ -439,7 +439,7 @@ button.set-main:active{opacity:.6}
 
 /* ================= 初期データ（在庫管理.pdf / 在庫管理2.pdf より） ================= */
 var APP_ID = 'sweets-zaiko';
-var APP_VER = '2026-11-30 12:15';
+var APP_VER = '2026-11-30 12:50';
 var K_ERR = 'sweetsZaiko.lastErr';
 window.addEventListener('error', function (e) {   // iPad で起きたエラーを、設定の「スプレッドシート」に出して確かめられるようにする
   try { localStorage.setItem(K_ERR, JSON.stringify(new Date().toLocaleString('ja-JP') + ' ' + (e.message || '') + (e.lineno ? '（' + e.lineno + '行）' : ''))); } catch (x) {}
@@ -1239,7 +1239,7 @@ function toast(msg, ok) {
 /* ================= スプレッドシートへの反映 ================= */
 /* 事務所のパソコンから在庫数を見られるよう、Google スプレッドシート（Apps Script のウェブアプリ）へ
    全項目の最新の在庫数をまとめて送る。数量を保存するたびに、数秒待ってから送る（まとめて1回） */
-var SY = Object.assign({ url: '', key: '', lastOk: null, lastErr: '', pending: false, seen: null, seenM: null }, lsGet(K_SYNC) || {});
+var SY = Object.assign({ url: '', key: '', lastOk: null, lastErr: '', pending: false, seen: null, seenM: null, rows: null, rowsFresh: false }, lsGet(K_SYNC) || {});
 delete SY.sheet;   // 2026/11/26 15時台の版の記録（初めて読んだ値を、取り込まずに覚えていた）は使わない
 // SY.seen：項目ごとに「アプリが最後に確かめたシートの在庫数・単位」（sheetKey の文字）。
 // null は「この仕組みの前の版から更新して、まだシートを読んでいない」。{} は「つないだばかり」。
@@ -1398,23 +1398,80 @@ function applyLocs(it, names) {
   it.locs = ids; sortLocs(it); migrateEntries(it); saveMaster();
   return true;
 }
-/* rows：Apps Script の read が返す [{name, stock, unit, target, loc}]。戻り値 {changed:[名前], failed:[名前], dirty:真偽} */
+/* 2026/11/30 にお店のシートにあった行。この版より前からある行は、事務所で足した商品として扱わない
+   （iPad で削除した商品の行がシートに残っていても、もう一度足さないため） */
+var BASE_ROWS = 'アサイー原料|アイス原料|マラサダ冷蔵|マラサダ冷凍|イチゴ|バナナ|キウイ|冷凍マンゴー|冷凍カットイチゴ|冷凍ブルーベリー|コムハニー|フルグラ|チョコグラ|コーンフレーク|オレオ|フチウェファー|クロッフル|イチゴソース|チョコソース|キャラメルソース|アンコ|生クリーム|カスタードクリーム|チョコクリーム|チーズケーキ|チョコケーキ|ハチミツ|砂糖|抹茶粉|アサイーカップ|アサイー蓋|アサイースプーン|アイスカップ|アイススプーン|クロッフル皿|クロッフル棒|テイクアウト容器|キッチンペーパー|ウェットテッシュ|ビニール手袋|ゴミ袋|一万円札|五千円札|千円札|500円玉|100円玉|その他 小銭|金庫の合計|プチウェファー'.split('|');
+/* iPad の商品の名前・前の名前・「金庫の合計」か */
+function knownRowName(name) {
+  if (name === '金庫の合計') return true;
+  return M.items.some(function (x) { return x.name === name || (x.aliases || []).indexOf(name) >= 0 || (NAME_ALIASES[x.id] || []).indexOf(name) >= 0; });
+}
+/* 事務所でシートに足された行から商品を作る（カテゴリは食材）。単位がまだ入っていなければ null（入るまで待つ）。
+   戻り値 {it, failed}：failed は読めなかった値があったとき true */
+function addFromSheet(row) {
+  var name = String(row.name).trim();
+  var sm = normSheet(row.stock).match(/^(\d+(?:\.\d+)?)([^\d.]*?)(以上)?$/), tm = normSheet(row.target).match(/^(\d+(?:\.\d+)?)([^\d.]*)$/);
+  var un = normSheet(row.unit) || (sm && sm[2]) || (tm && tm[2]) || '';
+  if (!un || /\d/.test(un) || un.length > 6 || un === '未確認') return null;
+  var u = unitIdOf(un), failed = false;
+  if (!u) { u = newId('u'); M.units.push({ id: u, name: un }); }    // 設定に無い単位は足す
+  var it = { id: newId('it'), name: name, cat: 'food', unit: u, req: null, locs: [], memo: '', active: true };
+  var sup = String(row.supplier === undefined || row.supplier === null ? '' : row.supplier).trim();
+  if (sup) it.memo = '購入先：' + sup;
+  var last = -1; M.items.forEach(function (x, i) { if (x.cat === 'food') last = i; });
+  M.items.splice(last + 1, 0, it);
+  var names = parseLocs(row.loc === undefined ? '' : row.loc);
+  if (names && names.length) applyLocs(it, names);
+  if (normSheet(row.target) !== '') {
+    var tv = parseTarget(row.target);
+    if (tv) applyTarget(it, tv); else failed = true;
+  }
+  var st = normSheet(row.stock);
+  if (st !== '' && st !== '未確認') {
+    var v = parseSheetValue(it, row.stock, row.unit);
+    if (v) putImported(it, v); else failed = true;
+  }
+  saveMaster();
+  return { it: it, failed: failed };
+}
+/* rows：Apps Script の read が返す [{name, stock, unit, target, loc, supplier}]。戻り値 {added:[名前], changed:[名前], failed:[名前], dirty:真偽} */
 function importFromSheet(rows) {
-  var mine = {}, mineM = {}, got = { changed: [], failed: [], dirty: false };
+  var mine = {}, mineM = {}, got = { added: [], changed: [], failed: [], dirty: false };
+  var pend = SY.pending;   // 取り込み中に設定を保存すると pending が立つので、最初の値で判断する
   syncItems().items.forEach(function (r) { mine[r.name] = sheetKey(r.stock, r.unit); mineM[r.name] = masterKey(r.target, r.loc); });
   // 前の版から更新した iPad が初めて読むとき：前の版ではシートに iPad の値を書いていたので、
   // iPad の値と違う値は事務所で直されたものとして扱う（iPad にまだ送っていない入力があるときは iPad を優先）
   var upgraded = !SY.seen, upgradedM = !SY.seenM;
   if (upgraded) SY.seen = {};
   if (upgradedM) SY.seenM = {};
+  // 事務所で足された行：前に読んだときに無かった名前の行。つなぎ直した直後は、今ある行を覚えるだけ
+  var firstRows = !SY.rows || typeof SY.rows !== 'object', freshRows = firstRows && !!SY.rowsFresh, present = {};
+  if (firstRows) { SY.rows = {}; if (!freshRows) BASE_ROWS.forEach(function (n) { SY.rows[n] = 1; }); }
+  SY.rowsFresh = false;
   rows.forEach(function (row) {
-    var it = itemByName(String(row.name || ''));
-    if (!it || !it.active) return;
+    var name = String(row.name || '').trim();
+    if (!name) return;
+    present[name] = 1;
+    var it = itemByName(name);
+    if (!it) {
+      if (!SY.rows[name] && !freshRows && !knownRowName(name)) {
+        var a = addFromSheet(row);
+        if (!a) return;                                     // 単位が入るまで待つ
+        got.added.push(name); got.dirty = true;
+        if (a.failed) got.failed.push(name);
+        SY.seen[name] = sheetKey(row.stock, row.unit);
+        if (row.target !== undefined && row.loc !== undefined) SY.seenM[name] = masterKey(row.target, row.loc);
+      }
+      SY.rows[name] = 1;
+      return;
+    }
+    SY.rows[name] = 1;
+    if (!it.active) return;
     var changed = false, failed = false;
     // 在庫数・単位
     (function () {
       var cur = sheetKey(row.stock, row.unit), known = SY.seen[it.name];
-      if (known === undefined && upgraded && !SY.pending) known = mine[it.name];
+      if (known === undefined && upgraded && !pend) known = mine[it.name];
       SY.seen[it.name] = cur;
       if (known === undefined || cur === known) return;    // 初めて見た行・事務所で直されていない行
       got.dirty = true;                                     // 確認日などを書き直すため、あとで送る
@@ -1433,7 +1490,7 @@ function importFromSheet(rows) {
     // 発注目安・保管場所（Apps Script が返すときだけ）
     if (row.target !== undefined && row.loc !== undefined) (function () {
       var cur = masterKey(row.target, row.loc), known = SY.seenM[it.name];
-      if (known === undefined && upgradedM && !SY.pending) known = mineM[it.name];
+      if (known === undefined && upgradedM && !pend) known = mineM[it.name];
       SY.seenM[it.name] = cur;
       if (known === undefined || cur === known) return;
       got.dirty = true;
@@ -1454,6 +1511,7 @@ function importFromSheet(rows) {
     if (changed && got.changed.indexOf(it.name) < 0) got.changed.push(it.name);
     if (failed && got.failed.indexOf(it.name) < 0) got.failed.push(it.name);
   });
+  Object.keys(SY.rows).forEach(function (n) { if (!present[n]) delete SY.rows[n]; });   // シートから消えた行は忘れる（また足されたら取り込む）
   saveSync();
   return got;
 }
@@ -1479,9 +1537,10 @@ function pullSheet(force) {
 function nameList(a) { return a.slice(0, 3).join('、') + (a.length > 3 ? ' ほか' + (a.length - 3) + '件' : ''); }
 function afterPull(got, inSync) {
   if (!got) return;
-  if (got.changed.length || got.failed.length) {
+  if (got.added.length || got.changed.length || got.failed.length) {
     if (screen === 'main') renderMain(); else if (screen === 'report') renderReport(); else if (screen === 'settings') renderSettings();
-    var msg = got.changed.length ? '事務所で変更された内容を取り込みました（' + nameList(got.changed) + '）' : '';
+    var msg = got.added.length ? '事務所で追加された商品を取り込みました（' + nameList(got.added) + '）' : '';
+    if (got.changed.length) msg += (msg ? '。' : '') + '事務所で変更された内容を取り込みました（' + nameList(got.changed) + '）';
     if (got.failed.length) msg += (msg ? '。' : '') + '読み取れない値はiPadの内容のままにします（' + nameList(got.failed) + '）';
     toast(msg, !got.failed.length);
   }
@@ -2079,7 +2138,7 @@ var ACT = {
     var url = $('#sy-url').value.trim(), key = $('#sy-key').value.trim();
     if (!/^https?:\/\/\S+$/.test(url)) { toast('URLを確認してください（https:// から始まるURL）'); return; }
     if (!key) { toast('合言葉を入力してください'); return; }
-    SY.url = url.replace(/[?&]key=[^&]*/, ''); SY.key = key; SY.lastErr = ''; SY.seen = {}; SY.seenM = {}; saveSync();   // つなぎ直したときは、シートの今の値を覚えるだけ（この iPad の数を書き込む）
+    SY.url = url.replace(/[?&]key=[^&]*/, ''); SY.key = key; SY.lastErr = ''; SY.seen = {}; SY.seenM = {}; SY.rows = null; SY.rowsFresh = true; saveSync();   // つなぎ直したときは、シートの今の値を覚えるだけ（この iPad の数を書き込む）
     renderSettings();
     toast('接続を確かめています…');
     fetch(syncUrl(), { method: 'GET' }).then(function (r) { return r.json(); }).then(function (j) {
